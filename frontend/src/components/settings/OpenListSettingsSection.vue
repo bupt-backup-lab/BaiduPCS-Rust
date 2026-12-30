@@ -162,10 +162,10 @@
               <el-radio-button label="on">接管模式</el-radio-button>
             </el-radio-group>
             <div class="form-tip">
-              同网盘内的新建文件夹、复制、移动、删除、重命名是否交由 OpenList 执行。<br />
-              • <b>关闭</b>：所有操作均走 BaiduPCS 原生接口；<br />
-              • <b>观察模式</b>：仅弹窗提醒该操作可由 OpenList 接管，仍走原生接口执行；<br />
-              • <b>接管模式</b>：真正改由 OpenList 执行，极大提高同盘文件整理效率并即时同步索引。<br />
+              同网盘内的新建文件夹、复制、移动、删除、重命名以及未加密音视频的播放是否交由 OpenList 执行。<br />
+              • <b>关闭</b>：所有操作均走 BaiduPCS 原生接口（加密文件、图片/PDF/文本与音视频均走内置预览）；<br />
+              • <b>观察模式</b>：仅弹窗提醒该操作/播放可由 OpenList 接管，仍走原生接口执行；<br />
+              • <b>接管模式</b>：文件整理改由 OpenList 执行，双击/点击「播放」未加密音视频时直接通过 OpenList 直链唤起播放器并支持字幕与剧集连播（加密文件、图片/PDF/文本仍保留内置预览）。<br />
               （提示：也可在页面顶栏点击 <code>OL·接管</code> / <code>OL·观察</code> 小标签随时一键快速切换）
             </div>
           </el-form-item>

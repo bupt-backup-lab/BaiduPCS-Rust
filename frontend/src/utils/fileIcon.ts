@@ -1,5 +1,3 @@
-import { SUBTITLE_EXT, VIDEO_EXT } from '@/utils/openlist'
-
 export type FileIconCategory =
   | 'folder'
   | 'video'
@@ -18,9 +16,11 @@ export type FileIconCategory =
   | 'ebook'
   | 'file'
 
+const VIDEO_EXT = /\.(mkv|mp4|avi|ts|m2ts|flv|wmv|mov|rmvb|webm|m4v|mpg|mpeg)$/i
 const AUDIO_EXT = /\.(mp3|flac|m4a|wav|aac|ogg|opus|ape|wma|alac|aiff)$/i
 const IMAGE_EXT = /\.(jpg|jpeg|png|gif|webp|bmp|svg|heic|heif|avif|ico|tiff|raw)$/i
 const ARCHIVE_EXT = /\.(zip|rar|7z|tar|gz|bz2|xz|tgz|tbz2|zst|iso|cab|lz4)$/i
+const SUBTITLE_EXT = /\.(srt|ass|ssa|vtt|sub|idx|sup)$/i
 const PDF_EXT = /\.pdf$/i
 const WORD_EXT = /\.(doc|docx|rtf|odt|wps)$/i
 const EXCEL_EXT = /\.(xls|xlsx|xlsm|csv|ods|et)$/i

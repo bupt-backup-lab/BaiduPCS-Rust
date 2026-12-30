@@ -262,6 +262,7 @@
           row-key="fs_id"
           style="width: 100%"
           @row-click="handleRowClick"
+          @row-dblclick="handleRowDblClick"
           @row-contextmenu="handleRowContextMenu"
           @selection-change="handleSelectionChange"
           @sort-change="handleSortChange"
@@ -269,7 +270,7 @@
           :row-class-name="getRowClassName"
       >
         <el-table-column type="selection" width="55" />
-        <el-table-column label="文件名" min-width="400" prop="server_filename" sortable="custom">
+        <el-table-column label="文件名" min-width="240" prop="server_filename" sortable="custom">
           <template #default="{ row }">
             <div class="file-name" :title="(row.is_encrypted || row.is_encrypted_folder) ? `加密${row.isdir === 1 ? '文件夹' : '文件'}: ${row.server_filename}` : ''">
               <FileTypeIcon :name="getDisplayName(row)" :is-dir="row.isdir === 1" :size="20" class="file-icon" />
@@ -359,7 +360,7 @@
             <FileTypeIcon :name="getDisplayName(item)" :is-dir="item.isdir === 1" :size="36" class="file-card-icon" />
             <div class="file-card-info">
               <div class="file-card-name" :title="(item.is_encrypted || item.is_encrypted_folder) ? `加密${item.isdir === 1 ? '文件夹' : '文件'}: ${item.server_filename}` : ''">
-                {{ getDisplayName(item) }}
+                <span class="file-card-name__text">{{ getDisplayName(item) }}</span>
                 <el-tag v-if="item.is_encrypted || item.is_encrypted_folder" type="warning" size="small" class="encrypted-tag-mobile">
                   加密
                 </el-tag>
@@ -368,7 +369,7 @@
                 <span v-if="item.isdir === 0">{{ formatFileSize(item.size) }}</span>
                 <span v-else>文件夹</span>
                 <span class="meta-divider">·</span>
-                <span>{{ formatTime(item.server_mtime) }}</span>
+                <span class="meta-time">{{ formatTime(item.server_mtime) }}</span>
               </div>
             </div>
           </div>
@@ -407,13 +408,23 @@
         <el-icon class="is-loading"><Loading /></el-icon>
         <span>加载中...</span>
       </div>
-      <div v-else-if="!(isSearchMode ? searchHasMore : hasMore) && fileList.length > 0" class="no-more">
+      <div v-else-if="listComplete && fileList.length > 0" class="no-more">
         没有更多了
       </div>
 
       <!-- 空状态 -->
       <el-empty v-if="!loading && !searchLoading && fileList.length === 0" :description="isSearchMode ? '未找到匹配的文件' : '当前目录为空'"/>
     </div>
+
+    <!-- 底部状态栏；移动端勾选时让位给批量操作栏（已选大小显示在操作栏内） -->
+    <FileStatusBar
+        v-if="listComplete !== null && !(isMobile && selectedFiles.length > 0)"
+        :stats="listStats"
+        :complete="listComplete"
+        :selected="selectedStats"
+        :search-mode="listIsSearch"
+        :compact="isMobile"
+    />
 
     <!-- 创建文件夹对话框 -->
     <el-dialog
@@ -513,6 +524,12 @@
         @finished="handleCrossAccountFinished"
     />
 
+    <!-- 在线预览 / 播放 -->
+    <FilePreviewDialog
+        v-model="previewVisible"
+        :target="previewTarget"
+    />
+
     <!-- 文件右键菜单 -->
     <FileContextMenu
         v-model="contextMenuVisible"
@@ -565,6 +582,7 @@
     >
       <div class="mobile-batch-bar__meta">
         <span class="mobile-batch-bar__count">已选 {{ selectedFiles.length }} 项</span>
+        <span v-if="selectedStats.files > 0" class="mobile-batch-bar__size">{{ formatFileSize(selectedStats.size) }}</span>
         <el-button class="mobile-batch-bar__select-all" text type="primary" size="small" @click="selectAllLoaded">全选</el-button>
         <el-button class="mobile-batch-bar__clear" text size="small" @click="clearMobileSelection">取消</el-button>
       </div>
@@ -628,7 +646,7 @@
     <EpisodePlayerBar
       :visible="!!activeEpisodePlayback"
       :filename="activeEpisodePlayback?.filename || ''"
-      :all-filenames="currentDir === activeEpisodePlayback?.dir ? fileList.map(f => f.server_filename) : (activeEpisodePlayback?.cachedFilenames || [])"
+      :all-filenames="(!isSearchMode && currentDir === activeEpisodePlayback?.dir) ? fileList.map(f => f.server_filename) : (activeEpisodePlayback?.cachedFilenames || [])"
       :play-mode="activeEpisodePlayback?.playMode || 'mpv'"
       @close="handleEpisodeClose"
       @switch="handleEpisodeSwitch"
@@ -647,12 +665,10 @@
 
 <script setup lang="ts">
 import {ref, onMounted, onBeforeUnmount, computed, nextTick, watch} from 'vue'
-import {useRoute, useRouter} from 'vue-router'
 import {ElMessage, ElMessageBox} from 'element-plus'
 import type {InputInstance, TableInstance} from 'element-plus'
 import EpisodePlayerBar from '@/components/EpisodePlayerBar.vue'
 import OpenListDualPaneModal from '@/components/OpenListDualPaneModal.vue'
-import FileTypeIcon from '@/components/FileTypeIcon.vue'
 import {
   getFileList,
   searchFiles,
@@ -679,6 +695,11 @@ import NetdiskFolderPickerModal from '@/components/NetdiskFolderPickerModal.vue'
 import FileContextMenu, {type ContextMenuItem} from '@/components/FileContextMenu.vue'
 import FileConflictDialog, {type ConflictChoice, type ConflictEntry} from '@/components/FileConflictDialog.vue'
 import CrossAccountTransferDialog from '@/components/CrossAccountTransferDialog.vue'
+import FileTypeIcon from '@/components/FileTypeIcon.vue'
+import FileStatusBar from '@/components/FileStatusBar.vue'
+import FilePreviewDialog from '@/components/FilePreviewDialog.vue'
+import type {PreviewTarget} from '@/api/stream'
+import {getPreviewInfo, isMediaKind} from '@/utils/previewKind'
 import type {CrossAccountJob, CrossAccountMode} from '@/api/crossAccount'
 import {useAuthStore} from '@/stores/auth'
 import {useUiPrefsStore} from '@/stores/uiPrefs'
@@ -698,24 +719,20 @@ import {
   Upload as UploadIcon,
   VideoPlay as VideoPlayIcon,
   Document as DocumentIcon,
+  View as ViewIcon,
 } from '@element-plus/icons-vue'
 import {
-  getOpenListDirectUrl,
   getOpenListDirUrl,
-  copyDirectUrl,
-  launchMpv,
-  openInBrowser,
   isMediaFile,
-  isVideoFile,
-  findMatchingSubtitles,
-  findNeighborEpisode,
-  formatEpisodeLabel,
   refreshOpenListDir,
   resolveAccountMount,
   splitPath,
   getRelativeParts,
 } from '@/utils/openlist'
+import {useOpenListPlayback} from '@/composables/useOpenListPlayback'
 import {useIsMobile} from '@/utils/responsive'
+import {summarizeFiles} from '@/utils/fileStats'
+import {useDirQuery, type DirHistoryMode} from '@/composables/useDirQuery'
 import {createDownload, createFolderDownload, createBatchDownload, type BatchDownloadItem, type DownloadConflictStrategy} from '@/api/download'
 import {createUpload, createFolderUpload, type UploadConflictStrategy} from '@/api/upload'
 import {getConfig, updateRecentDirDebounced, setDefaultDownloadDir, type DownloadConfig, type UploadConfig} from '@/api/config'
@@ -729,20 +746,9 @@ import type {FileEntry} from '@/api/filesystem'
 // 响应式检测
 const isMobile = useIsMobile()
 
-const route = useRoute()
-const router = useRouter()
 const uiPrefsStore = useUiPrefsStore()
 const openListStore = useOpenListStore()
 const openListRefreshing = ref(false)
-
-interface ActiveEpisodePlayback {
-  dir: string
-  filename: string
-  playMode: 'mpv' | 'browser'
-  cachedFilenames: string[]
-}
-
-const activeEpisodePlayback = ref<ActiveEpisodePlayback | null>(null)
 
 // 下载配置状态
 const downloadConfig = ref<DownloadConfig | null>(null)
@@ -766,6 +772,12 @@ const currentDir = ref('/')
 const pendingDir = ref<string | null>(null)
 const currentPage = ref(1)
 const hasMore = ref(true)
+// 当前列表（目录或搜索结果）是否已全部加载；null 表示尚未加载过。
+// 不能用 hasMore 代替：加载失败时 hasMore 也会置 false
+const listComplete = ref<boolean | null>(null)
+// 当前列表内容是否为搜索结果。isSearchMode 在发起搜索时就置位，
+// 而搜索失败、或从搜索结果进入目录失败时，列表内容并未更换
+const listIsSearch = ref(false)
 // 排序状态（透传给百度接口：name/time/size + 升降序）
 const sortOrder = ref<FileSortOrder>('name')
 const sortDesc = ref(false)
@@ -782,6 +794,12 @@ const showFilePicker = ref(false)
 
 // 批量选择状态
 const selectedFiles = ref<FileItem[]>([])
+// 已选 fs_id 集合：供表格行 class / 移动端卡片逐行判断选中，避免每行线性扫描 selectedFiles
+const selectedFsIds = computed(() => new Set(selectedFiles.value.map((f) => f.fs_id)))
+// 状态栏统计：网盘接口不返回目录总数，只能统计已加载部分
+const summarize = (files: FileItem[]) => summarizeFiles(files, (f) => f.isdir === 1, (f) => f.size)
+const listStats = computed(() => summarize(fileList.value))
+const selectedStats = computed(() => summarize(selectedFiles.value))
 const showDownloadPicker = ref(false)
 const batchDownloading = ref(false)
 const batchDeleting = ref(false)
@@ -878,14 +896,18 @@ function normalizeDirPath(p: string): string {
   return trimmed === '' ? '/' : trimmed
 }
 
-// 目录列表加载结果：not_found 为百度 errno -9（目录不存在）；被更新请求取代或无需加载均视为 ok
-type LoadResult = 'ok' | 'not_found' | 'error'
+// 目录与地址栏 /files?path=<目录> 同步
+const dirQuery = useDirQuery('/files', (p) => normalizeDirPath(`/${p}`.replace(/\/+/g, '/')))
 
-// 加载文件列表；silent 时失败不弹错误提示，由调用方处理
+// 目录列表加载结果：not_found 为百度 errno -9（目录不存在）；stale 为已被更新的请求取代，
+// 调用方应直接放弃后续处理；无需加载视为 ok
+type LoadResult = 'ok' | 'not_found' | 'error' | 'stale'
+
+// 加载文件列表；silent 时失败不弹错误提示，由调用方处理；history 为成功后写入地址栏的方式
 async function loadFiles(
     dir: string,
     append: boolean = false,
-    options: { silent?: boolean } = {},
+    options: { silent?: boolean; history?: DirHistoryMode } = {},
 ): Promise<LoadResult> {
   if (append && (loadingMore.value || !hasMore.value)) return 'ok'
   const version = ++fileRequestVersion
@@ -901,8 +923,7 @@ async function loadFiles(
     // 切换目录/刷新时，清掉可能残留的分页 loading，避免被上一目录的在途分页请求
     // 卡住（其回调因版本过期而不再复位 loadingMore）
     loadingMore.value = false
-    currentPage.value = 1
-    hasMore.value = true
+    // currentPage / hasMore 只在成功后更新：失败时原列表仍在，要能继续翻页
   }
 
   // 追加时请求下一页；页码只在成功后前进，避免失败时无限累加
@@ -910,7 +931,7 @@ async function loadFiles(
 
   try {
     const data = await getFileList(dir, requestPage, 50, sortOrder.value, sortDesc.value)
-    if (version !== fileRequestVersion) return 'ok'
+    if (version !== fileRequestVersion) return 'stale'
 
     if (append) {
       // 防御：追加结果必须仍属于当前目录，避免旧目录的分页请求覆盖/污染已跳转的目录
@@ -919,19 +940,22 @@ async function loadFiles(
       fileList.value = [...fileList.value, ...data.list]
     } else {
       fileList.value = data.list
+      listIsSearch.value = false
       currentDir.value = dir
       uiPrefsStore.setLastNetdiskDir(ownerUid, dir)
       // 与桌面端 el-table 换数据后清空勾选一致（含切目录 / 刷新 / 排序）
       selectedFiles.value = []
+      dirQuery.syncDir(dir, options.history ?? 'replace')
     }
 
     hasMore.value = data.has_more
+    listComplete.value = !data.has_more
     currentPage.value = data.page
     return 'ok'
   } catch (error: any) {
-    if (version !== fileRequestVersion) return 'ok'
-    // 失败时停止继续加载，避免滚动加载在出错后不断 page+1 重发造成死循环
-    hasMore.value = false
+    if (version !== fileRequestVersion) return 'stale'
+    // 翻页失败时停止继续加载，避免滚动加载在出错后不断重发造成死循环
+    if (append) hasMore.value = false
     if (!options.silent) {
       ElMessage.error(error.message || '加载文件列表失败')
     }
@@ -958,6 +982,8 @@ function handleSortChange({ prop, order }: { prop: string; order: 'ascending' | 
   // order 为 null（取消排序）时回退到默认：文件名升序
   sortOrder.value = order ? (SORT_PROP_MAP[prop] ?? 'name') : 'name'
   sortDesc.value = order === 'descending'
+  // 重排失败时原列表仍是旧顺序，不能再按新顺序接着翻页；成功后会重新置位
+  hasMore.value = false
   loadFiles(currentDir.value)
 }
 
@@ -966,6 +992,8 @@ async function loadNextPage() {
   // loading 为 true 表示正在切换目录/刷新（首屏加载中），此时 currentDir 仍是旧值，
   // 不能触发分页，否则会用旧目录发出 page+1 请求并覆盖掉目录跳转结果
   if (loading.value || loadingMore.value || !hasMore.value) return
+  // 尚未成功加载过，或列表仍是搜索结果（进入目录失败）：没有可接着翻页的目录列表
+  if (listComplete.value === null || listIsSearch.value) return
   await loadFiles(currentDir.value, true)
 }
 
@@ -998,7 +1026,7 @@ function navigateToDir(dir: string) {
   if (isSearchMode.value) {
     resetSearchState()
   }
-  loadFiles(dir)
+  loadFiles(dir, false, { history: 'push' })
 }
 
 // 刷新文件列表
@@ -1011,10 +1039,58 @@ function refreshFileList() {
 
 // 行点击事件
 function handleRowClick(row: FileItem) {
+  // 移动端已有勾选（底部批量栏出现）：点文件卡片切换勾选，不弹预览打断批量操作；文件夹照常进入
+  if (isMobile.value && row.isdir === 0 && selectedFiles.value.length > 0) {
+    toggleMobileSelect(row)
+    return
+  }
   if (row.isdir === 1) {
     // 进入目录
     navigateToDir(row.path)
+  } else if (isMobile.value && (canPreview(row) || isPlaybackTakenOver(row))) {
+    // 移动端卡片：点文件直接预览/播放（桌面端单击不打开，避免误触，改为双击）
+    playOrPreview(row, openPreview)
   }
+}
+
+// 桌面端双击文件行：预览/播放
+function handleRowDblClick(row: FileItem) {
+  if (row.isdir === 0 && (canPreview(row) || isPlaybackTakenOver(row))) {
+    playOrPreview(row, openPreview)
+  }
+}
+
+// =====================================================
+// 在线预览 / 播放
+// =====================================================
+
+const previewVisible = ref(false)
+/** uid 是打开预览时的快照：弹窗开着时切换账号，不能拿新账号去签发旧文件的票据 */
+const previewTarget = ref<PreviewTarget | null>(null)
+
+/** 加密且没有加密映射：拿不到原始文件名，类型要等服务端解密首块后识别 */
+function isTypeUnknown(file: FileItem): boolean {
+  return file.is_encrypted && !file.original_name
+}
+
+/** 按显示名（加密文件用原始名）判断类型是否可预览；类型未知的加密文件也给预览入口，由服务端识别 */
+function canPreview(file: FileItem): boolean {
+  if (file.isdir !== 0) return false
+  return isTypeUnknown(file) || getPreviewInfo(getDisplayName(file)).kind !== 'unsupported'
+}
+
+function openPreview(file: FileItem) {
+  previewTarget.value = {
+    source: 'remote',
+    uid: authStore.activeUid,
+    fs_id: file.fs_id,
+    path: file.path,
+    name: getDisplayName(file),
+    size: file.is_encrypted ? (file.original_size ?? file.size) : file.size,
+    encrypted: file.is_encrypted,
+    typeUnknown: isTypeUnknown(file),
+  }
+  previewVisible.value = true
 }
 
 // 行样式
@@ -1022,7 +1098,7 @@ function getRowClassName({row}: { row: FileItem }) {
   const classes: string[] = []
   if (row.isdir === 1) classes.push('directory-row')
   if (locatedPath.value !== null && row.path === locatedPath.value) classes.push('row-located')
-  if (selectedFiles.value.some((f) => f.fs_id === row.fs_id)) classes.push('is-selected')
+  if (selectedFsIds.value.has(row.fs_id)) classes.push('is-selected')
   return classes.join(' ')
 }
 
@@ -1340,7 +1416,7 @@ function handleSelectionChange(selection: FileItem[]) {
 }
 
 function isFileSelected(item: FileItem): boolean {
-  return selectedFiles.value.some((f) => f.fs_id === item.fs_id)
+  return selectedFsIds.value.has(item.fs_id)
 }
 
 function toggleMobileSelect(item: FileItem) {
@@ -1607,19 +1683,32 @@ async function handleSearch() {
   isSearchMode.value = true
   searchPage.value = 1
   const version = ++fileRequestVersion
+  // 在途的目录加载 / 翻页已被取代，其回调不会再复位这些状态
+  pendingDir.value = null
+  loadingMore.value = false
+  // 失败时旧结果仍在，不能用新关键词接着翻页；成功后会重新置位
+  searchHasMore.value = false
 
   try {
     const data = await searchFiles(keyword, 1, 100)
     if (version !== fileRequestVersion) return
     fileList.value = data.list as FileItem[]
+    listIsSearch.value = true
     searchHasMore.value = data.has_more
+    listComplete.value = !data.has_more
     selectedFiles.value = []
   } catch (error: any) {
+    if (version !== fileRequestVersion) return
+    // 列表内容未更换：之前是目录就退回目录态
+    isSearchMode.value = listIsSearch.value
     ElMessage.error(error.message || '搜索失败')
     console.error('搜索失败:', error)
   } finally {
-    searchLoading.value = false
-    loading.value = false
+    // 已被新的目录加载取代时，loading 归新请求管理
+    if (version === fileRequestVersion) {
+      searchLoading.value = false
+      loading.value = false
+    }
   }
 }
 
@@ -1638,6 +1727,7 @@ async function loadMoreSearchResults() {
     if (version !== fileRequestVersion) return
     fileList.value = [...fileList.value, ...(data.list as FileItem[])]
     searchHasMore.value = data.has_more
+    listComplete.value = !data.has_more
     searchPage.value = requestPage
   } catch (error: any) {
     if (version !== fileRequestVersion) return
@@ -1653,7 +1743,12 @@ async function loadMoreSearchResults() {
 }
 
 function resetSearchState(options: { keepExpanded?: boolean } = {}) {
-  fileRequestVersion++
+  // 作废在途搜索（其回调不再复位 loading 状态）；非搜索态下不能动版本号，否则会误伤在途的目录加载
+  if (isSearchMode.value) {
+    fileRequestVersion++
+    searchLoading.value = false
+    loadingMore.value = false
+  }
   isSearchMode.value = false
   searchKeyword.value = ''
   searchExpanded.value = options.keepExpanded ?? false
@@ -1753,7 +1848,7 @@ function getInitialDir(): string {
   return uiPrefsStore.getLastNetdiskDir(authStore.activeUid) ?? '/'
 }
 
-// 目录不存在时逐级向上，打开最近一个仍存在的上级目录；返回打开的目录，全部失败返回 null
+// 目录不存在时逐级向上，打开最近一个仍存在的上级目录；返回打开的目录，全部失败或已被其他操作取代返回 null
 async function openNearestExistingDir(dir: string): Promise<string | null> {
   let cur = normalizeDirPath(dir)
   while (cur !== '/') {
@@ -1761,6 +1856,7 @@ async function openNearestExistingDir(dir: string): Promise<string | null> {
     // 根目录失败时按常规弹出错误（此时多半是网络 / 登录问题）
     const result = await loadFiles(cur, false, { silent: cur !== '/' })
     if (result === 'ok') return cur
+    if (result === 'stale') return null
     if (result === 'error') break
   }
   if (cur !== '/' && (await loadFiles('/')) === 'ok') return '/'
@@ -1771,19 +1867,22 @@ function describeDir(dir: string): string {
   return dir === '/' ? '根目录' : `「${dir}」`
 }
 
-// 加载起始目录；记忆的目录已被删除 / 移走时回退到最近的上级目录
-async function loadInitialDir() {
-  const dir = getInitialDir()
+// 打开记忆 / 链接中的目录；目录已被删除 / 移走时回退到最近的上级目录
+async function openDirWithFallback(dir: string, label: string) {
   const result = await loadFiles(dir, false, { silent: dir !== '/' })
-  if (result === 'ok' || dir === '/') return
+  if (result === 'ok' || result === 'stale' || dir === '/') return
   const opened = await openNearestExistingDir(dir)
   if (opened !== null) {
     ElMessage.info(
         result === 'not_found'
-            ? `上次浏览的目录「${dir}」已不存在，已打开${describeDir(opened)}`
-            : `无法打开上次浏览的目录「${dir}」，已打开${describeDir(opened)}`,
+            ? `${label}「${dir}」已不存在，已打开${describeDir(opened)}`
+            : `无法打开${label}「${dir}」，已打开${describeDir(opened)}`,
     )
   }
+}
+
+function loadInitialDir() {
+  return openDirWithFallback(getInitialDir(), '上次浏览的目录')
 }
 
 // 定位到网盘中的文件：打开所在目录，翻页找到目标并高亮滚动到可见区域
@@ -1792,6 +1891,7 @@ async function locateInNetdisk(dir: string, targetPath: string | null) {
     resetSearchState()
   }
   const result = await loadFiles(dir, false, { silent: dir !== '/' })
+  if (result === 'stale') return
   if (result !== 'ok') {
     if (dir === '/') return
     const opened = await openNearestExistingDir(dir)
@@ -1824,18 +1924,33 @@ async function locateInNetdisk(dir: string, targetPath: string | null) {
   el?.scrollIntoView?.({ block: 'center' })
 }
 
-// 处理 /files?path=<目录>&highlight=<文件路径> 定位请求（来自上传管理），处理后清掉 query
-function consumeLocateQuery(): boolean {
-  // 离场过渡期间路由已指向其他页面，不处理
-  if (route.path !== '/files') return false
-  const dir = typeof route.query.path === 'string' ? route.query.path : ''
-  if (!dir) return false
-  const target = typeof route.query.highlight === 'string' ? route.query.highlight : null
-  void router.replace({ path: route.path })
-  void locateInNetdisk(normalizeDirPath(dir), target)
-  return true
+// 打开地址栏指定的目录（直达链接、前进 / 后退、上传管理的定位跳转）；
+// 带 highlight 时定位到该文件，目录加载成功后 highlight 从地址栏去掉
+function openDirFromUrl() {
+  const dir = dirQuery.dirInUrl()
+  const target = dirQuery.highlightInUrl()
+  if (target !== null) {
+    void locateInNetdisk(dir, target)
+    return
+  }
+  // 与正在加载 / 已打开的目录一致：地址栏是本页自己写入的，无需重复加载
+  const opening = loading.value ? pendingDir.value : null
+  if (
+      listComplete.value !== null &&
+      !isSearchMode.value &&
+      dir === normalizeDirPath(opening ?? currentDir.value)
+  ) {
+    // 同一目录的非规范写法（如 /a/）换成规范地址
+    if (opening === null) dirQuery.syncDir(dir, 'replace')
+    return
+  }
+  if (isSearchMode.value) {
+    resetSearchState()
+  }
+  void openDirWithFallback(dir, '链接指向的目录')
 }
 
+// 地址栏仍是旧账号的目录，不采用；加载成功后会替换为新账号的目录
 // 多账号切换处理器：切到新账号上次浏览的目录（未开启记忆 / 无记录则根目录）
 // （新账号的目录树通常与旧账号不同，沿用旧 currentDir 会 404 或显示空）
 function handleActiveChanged() {
@@ -1843,19 +1958,25 @@ function handleActiveChanged() {
     resetSearchState()
   }
   selectedFiles.value = []
+  // 新账号加载失败时列表仍属旧账号，不能用新账号接着翻页；成功后会重新置位
+  hasMore.value = false
   void loadInitialDir()
   loadDownloadConfig()
 }
 
-// 已在网盘管理页时再次收到定位请求
-watch(() => route.query.path, () => {
-  consumeLocateQuery()
+// 浏览器前进 / 后退、手动改地址，或已在本页时再次收到定位请求
+watch(() => [dirQuery.route.path, dirQuery.route.query.path, dirQuery.route.query.highlight], () => {
+  // 离场过渡期间路由已指向其他页面，不处理
+  if (dirQuery.isActive()) openDirFromUrl()
 })
 
 // 组件挂载时加载起始目录和配置
 onMounted(() => {
   document.addEventListener('mousedown', handleSearchOutsidePointerDown)
-  if (!consumeLocateQuery()) {
+  // 起始目录优先级：地址栏 > 目录记忆 > 根目录
+  if (dirQuery.hasDir()) {
+    openDirFromUrl()
+  } else {
     void loadInitialDir()
   }
   loadDownloadConfig()
@@ -1864,6 +1985,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  // 作废在途请求，避免离开后仍继续回退 / 弹提示
+  fileRequestVersion++
   document.removeEventListener('mousedown', handleSearchOutsidePointerDown)
   window.removeEventListener('multi-account:active-changed', handleActiveChanged)
 })
@@ -2287,6 +2410,22 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   if (single?.isdir === 1) {
     items.push({ key: 'open', label: '打开', icon: FolderOpenedIcon })
   }
+  if (single && (canPreview(single) || isPlaybackTakenOver(single))) {
+    const takenOver = isPlaybackTakenOver(single)
+    const media = isMediaKind(getPreviewInfo(getDisplayName(single)).kind) || isMediaFile(single.server_filename)
+    items.push({
+      key: 'preview',
+      label: takenOver ? '播放 (OpenList)' : media ? '播放' : '预览',
+      icon: media ? VideoPlayIcon : ViewIcon,
+    })
+    if (takenOver && canPreview(single)) {
+      items.push({
+        key: 'native-preview',
+        label: '内置预览 (BaiduPCS)',
+        icon: ViewIcon,
+      })
+    }
+  }
   if (single && isSearchMode.value) {
     items.push({ key: 'open-parent', label: '打开所在目录', icon: FolderIcon })
   }
@@ -2338,12 +2477,20 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   // OpenList 联动（单文件且开启联动时提供直链复制、MPV 串流、浏览器打开）
   if (single && single.isdir === 0 && openListStore.config.enabled) {
     const isMedia = isMediaFile(single.server_filename)
+    const takenOver = isPlaybackTakenOver(single)
     if (isMedia) {
-      items.push(
-        { key: 'openlist-mpv', label: 'MPV 播放', icon: VideoPlayIcon, divided: true },
-        { key: 'openlist-open', label: '浏览器打开', icon: DocumentIcon },
-        { key: 'openlist-copy', label: '复制 OpenList 链接', icon: LinkIcon }
-      )
+      if (!takenOver) {
+        items.push(
+          { key: 'openlist-mpv', label: 'MPV 播放', icon: VideoPlayIcon, divided: true },
+          { key: 'openlist-open', label: '浏览器打开', icon: DocumentIcon },
+          { key: 'openlist-copy', label: '复制 OpenList 链接', icon: LinkIcon }
+        )
+      } else {
+        items.push(
+          { key: 'openlist-open', label: '浏览器打开 (OpenList)', icon: DocumentIcon, divided: true },
+          { key: 'openlist-copy', label: '复制 OpenList 链接', icon: LinkIcon }
+        )
+      }
     } else {
       items.push(
         { key: 'openlist-open', label: '浏览器打开', icon: DocumentIcon, divided: true },
@@ -2365,7 +2512,7 @@ function openContextMenu(x: number, y: number, targets: FileItem[]) {
 /** PC 表格行右键：与百度网盘网页版一致，右键已选中的行作用于整个选区，否则改为只选中该行 */
 function handleRowContextMenu(row: FileItem, _column: unknown, event: MouseEvent) {
   event.preventDefault()
-  const inSelection = selectedFiles.value.some((f) => f.fs_id === row.fs_id)
+  const inSelection = selectedFsIds.value.has(row.fs_id)
   if (!inSelection) {
     fileTableRef.value?.clearSelection()
     fileTableRef.value?.toggleRowSelection(row, true)
@@ -2400,6 +2547,12 @@ function handleContextMenuSelect(key: string) {
     case 'open-parent':
       navigateToDir(dirname(first.path))
       break
+    case 'preview':
+      playOrPreview(first, openPreview)
+      break
+    case 'native-preview':
+      openPreview(first)
+      break
     case 'download':
       void downloadFiles(targets)
       break
@@ -2433,148 +2586,33 @@ function handleContextMenuSelect(key: string) {
     case 'refresh':
       refreshFileList()
       break
-    case 'openlist-copy': {
-      const activeUser = authStore.activeAccount || authStore.user
-      const res = getOpenListDirectUrl(activeUser, currentDir.value, first.server_filename, openListStore.config)
-      if (res.error) {
-        ElMessage.warning(res.error)
-      } else if (res.url) {
-        void copyDirectUrl(res.url)
-      }
+    case 'openlist-copy':
+      copyOpenListLink(first)
       break
-    }
-    case 'openlist-open': {
-      const allNames = fileList.value.map((f) => f.server_filename)
-      if (launchOpenListMediaInFiles(currentDir.value, first.server_filename, 'browser', allNames, first.size)) {
-        if (isVideoFile(first.server_filename)) {
-          activeEpisodePlayback.value = {
-            dir: currentDir.value,
-            filename: first.server_filename,
-            playMode: 'browser',
-            cachedFilenames: allNames,
-          }
-        }
-      }
+    case 'openlist-open':
+      playWithOpenList(first, 'browser')
       break
-    }
-    case 'openlist-mpv': {
-      const allNames = fileList.value.map((f) => f.server_filename)
-      if (launchOpenListMediaInFiles(currentDir.value, first.server_filename, 'mpv', allNames, first.size)) {
-        if (isVideoFile(first.server_filename)) {
-          activeEpisodePlayback.value = {
-            dir: currentDir.value,
-            filename: first.server_filename,
-            playMode: 'mpv',
-            cachedFilenames: allNames,
-          }
-        }
-      }
+    case 'openlist-mpv':
+      playWithOpenList(first, 'mpv')
       break
-    }
   }
 }
 
-function getOpenListSubUrlsForFile(dir: string, videoName: string, candidateNames: string[]): string[] {
-  const activeUser = authStore.activeAccount || authStore.user
-  const matched = findMatchingSubtitles(videoName, candidateNames)
-  const subUrls: string[] = []
-  for (const subName of matched) {
-    const subRes = getOpenListDirectUrl(activeUser, dir, subName, openListStore.config)
-    if (subRes.url) subUrls.push(subRes.url)
-  }
-  return subUrls
-}
-
-function launchOpenListMediaInFiles(
-  dir: string,
-  filename: string,
-  playMode: 'mpv' | 'browser',
-  candidateNames: string[],
-  size?: number,
-  displayTitle?: string
-): boolean {
-  const activeUser = authStore.activeAccount || authStore.user
-  const res = getOpenListDirectUrl(activeUser, dir, filename, openListStore.config)
-  if (res.error) {
-    ElMessage.warning(res.error)
-    return false
-  }
-  if (!res.url) return false
-
-  const title = displayTitle || filename
-  if (playMode === 'mpv') {
-    const subUrls = getOpenListSubUrlsForFile(dir, filename, candidateNames)
-    launchMpv(
-      res.url,
-      size,
-      title,
-      openListStore.config.desktopScheme,
-      subUrls,
-      {
-        androidPackage: openListStore.config.androidPackage,
-        iosScheme: openListStore.config.iosScheme,
-      }
-    )
-  } else {
-    openInBrowser(res.url, size, title)
-  }
-  return true
-}
-
-function handleEpisodeClose() {
-  activeEpisodePlayback.value = null
-}
-
-function handleEpisodeSwitch(dir: -1 | 1) {
-  if (!activeEpisodePlayback.value) return
-  const currentPb = activeEpisodePlayback.value
-  const allNames =
-    currentDir.value === currentPb.dir
-      ? fileList.value.map((f) => f.server_filename)
-      : currentPb.cachedFilenames
-
-  const neighbor = findNeighborEpisode(allNames, currentPb.filename, dir)
-  if (neighbor.error) {
-    ElMessage.warning(neighbor.error)
-    return
-  }
-
-  if (neighbor.name) {
-    const targetFile = fileList.value.find((f) => f.server_filename === neighbor.name)
-    const label = (neighbor.key ? formatEpisodeLabel(neighbor.key) + '：' : '') + neighbor.name
-    if (launchOpenListMediaInFiles(currentPb.dir, neighbor.name, currentPb.playMode, allNames, targetFile?.size, label)) {
-      activeEpisodePlayback.value.filename = neighbor.name
-      ElMessage.success(`已切换至${dir > 0 ? '下一集' : '上一集'}：${label}`)
-    }
-  }
-}
-
-function handleEpisodeCopy() {
-  if (!activeEpisodePlayback.value) return
-  const activeUser = authStore.activeAccount || authStore.user
-  const res = getOpenListDirectUrl(
-    activeUser,
-    activeEpisodePlayback.value.dir,
-    activeEpisodePlayback.value.filename,
-    openListStore.config
-  )
-  if (res.error) {
-    ElMessage.warning(res.error)
-  } else if (res.url) {
-    void copyDirectUrl(res.url)
-  }
-}
-
-function handleEpisodeReLaunch() {
-  if (!activeEpisodePlayback.value) return
-  const currentPb = activeEpisodePlayback.value
-  const targetFile = fileList.value.find((f) => f.server_filename === currentPb.filename)
-  const allNames =
-    currentDir.value === currentPb.dir
-      ? fileList.value.map((f) => f.server_filename)
-      : currentPb.cachedFilenames
-  launchOpenListMediaInFiles(currentPb.dir, currentPb.filename, currentPb.playMode, allNames, targetFile?.size, currentPb.filename)
-}
+const {
+  activeEpisodePlayback,
+  isPlaybackTakenOver,
+  playWithOpenList,
+  playOrPreview,
+  copyOpenListLink,
+  handleEpisodeClose,
+  handleEpisodeSwitch,
+  handleEpisodeCopy,
+  handleEpisodeReLaunch,
+} = useOpenListPlayback({
+  currentDir,
+  isSearchMode,
+  fileList,
+})
 
 function handleOpenListGoto() {
   const activeUser = authStore.activeAccount || authStore.user
@@ -3037,6 +3075,13 @@ export {Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Download, Share, Load
     flex-shrink: 0;
   }
 
+  &__size {
+    font-size: 12px;
+    color: var(--el-text-color-secondary);
+    margin-right: 4px;
+    white-space: nowrap;
+  }
+
   &__actions {
     display: flex;
     flex-wrap: wrap;
@@ -3139,6 +3184,14 @@ export {Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Download, Share, Load
     align-items: center;
     gap: 4px;
 
+    // 容器是 flex，文字会成为匿名 flex 子项，容器上的 text-overflow 对它不生效；
+    // 省略号必须加在包住文字的子元素上
+    .file-card-name__text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
     .encrypted-tag-mobile {
       flex-shrink: 0;
     }
@@ -3157,6 +3210,18 @@ export {Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Download, Share, Load
 
     .meta-divider {
       color: #dcdfe6;
+    }
+
+    // 同 .file-card-name：flex 子项要自己收缩并显示省略号，大小 / "文件夹" 保持完整
+    > span {
+      flex-shrink: 0;
+    }
+
+    > .meta-time {
+      flex-shrink: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
   }
 

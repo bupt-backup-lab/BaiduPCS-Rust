@@ -2,7 +2,63 @@
 
 本文档记录了 BaiduPCS-Rust 的所有版本更新历史。
 
-## v2.4.2 (当前版本)
+## v2.5.1 (当前版本)
+
+本版本是**维护版本**，在 `v2.5.0` 基础上把**自动备份任务搬进上传管理页**（可看进度、暂停 / 恢复 / 取消，普通上传与自动备份互不干扰，感谢 @cloudiful PR #205），文件列表新增**子目录与地址栏同步**与**底部状态栏**；并修自动备份结束后活跃数不归零、已传字节数翻倍、加密失败卡在「传输中」，以及重启后加密上传失败、加密中暂停 / 删除不生效等旧问题。
+
+**新功能：**
+- ✨ **上传管理·显示并控制自动备份任务**（感谢 @cloudiful PR #205；issue #145）：上传页顶部统计改为「普通上传进行中 N」，下方以卡片列出所有未结束的自动备份（排队中 / 准备中 / 上传中 / 已暂停）：配置名、所属账号徽标、创建时间、状态标签、进度条与已传 / 总字节、已完成 / 跳过 / 失败计数，每张卡片可暂停 / 恢复 / 取消；跟随账号筛选，订阅 WebSocket `backup:*` 事件实时更新（进度事件直接覆盖当前行），断线或加载失败时自适应轮询兜底（5–30 秒）并可手动重试。批量操作菜单标明「仅限普通上传」，暂停 / 恢复 / 清除已完成 / 清除失败（含历史库里的失败上传记录，SQL 加 `is_backup = 0` 限定）都不再触碰自动备份上传任务；页头与账号过滤计数只算普通上传与备份卡片。后端新增 `GET /api/v1/autobackup/tasks/active`，直接返回跨配置未结束的备份任务（`lightweight_clone_task` 轻量字段，不含 `pending_files` 等大字段，`owner_uid` 缺省时由所属配置补齐），上传页不再按配置翻页拉取备份历史
+- ✨ **上传管理·取消本次备份**：备份任务详情弹窗新增「取消任务」，与自动备份页主卡片的取消共用同一套确认流程（确认框写明配置名、创建时间与「不会影响其他任务或后续自动备份」，确认后再复查任务仍活跃，处理中按钮禁用）。取消只影响本次备份：立即把任务与未结束的文件置为已取消（`BackupFileStatus::Cancelled`）并落库，清空待完成集合后从内存移除再推状态事件；删除名下全部未成功的上传子任务（待完成、本次运行中失败、重启前失败的），按内存与落库的加密文件名清理本次的加密映射（`config_id` + 非目录 + `status` 为 `pending` / `uploading` / `failed` + 文件名 IN，分批 500）与临时密文（`<name>.dat` 与 `<name>.*.part`），同配置下其他备份任务的上传与映射不受影响；取消期间才创建出来的上传子任务会被回收，续传中因取消而启动失败的文件记为已取消而不是失败。前端文件状态新增「已取消」，旧数据里已取消任务下未结束的文件也按已取消展示；详情弹窗刷新后保持当前选中的任务、过期响应不再覆盖新结果，宽度改为 `min(600px, 96vw)`；自动备份页取消 / 暂停 / 恢复后只刷新顶部统计（300ms 合并），不再整页重载，切换账号时关闭详情并作废在途请求
+- ✨ **文件列表·子目录与地址栏同步**：网盘管理与本地文件页面把当前目录写入地址栏 `?path=`（根目录不带 query）：用户主动进入子目录用 `push`，初始化 / 回退 / 切账号 / 刷新用 `replace`；支持浏览器前进 / 后退、刷新与直达链接，地址栏指向的目录不存在或不可用时逐级回退到最近存在的上级目录并提示，`highlight` 定位参数在目录加载成功后从地址栏去掉。本地文件列表路径支持相对下载目录的写法，`..` 在 join 前拒绝；目录不存在 / 不是目录 / 越界等统一返回 404，供前端回退到上级目录
+- ✨ **文件列表·底部状态栏**：网盘与本地文件列表底部显示目录统计（文件夹数、文件数、总大小）与已选统计（已选文件大小合计，不含文件夹，混合选择时注明）；网盘列表按已加载条目统计，未加载完显示「已加载」，搜索时显示结果条数；本地文件由后端对整个目录统计（`ListResponse` 新增 `folderCount` / `fileCount` / `totalSize`，不受分页影响）并返回下载根目录 `rootPath`；移动端使用精简文案，勾选时让位给批量操作栏并在栏内显示已选文件大小
+
+**问题修复：**
+- 🐛 **自动备份·结束后活跃数不归零、已传字节数翻倍、加密失败卡在「传输中」**：旧版多条结束路径（无文件可备份 / 下载、同步没有传输任务、执行报错、上传 / 下载管理器未设置等）只改内存状态、不落库也不从内存移除，顶部「N 个任务进行中」一直不归零、配置也被当成仍有活跃任务而跳过后续触发；已传字节数在完成通知里又加了一次文件大小，与进度重算叠加导致翻倍；加密失败只发普通上传事件、不归还槽位与活跃计数，备份任务一直停在「传输中」。现统一走 `settle_task` / `settle_task_static`：写库成功后从内存移除再推状态与完成 / 失败事件，已传字节统一按「已完成取文件大小、其余取实际已传」重算（完成时同时回填文件的 `transferred_bytes`），加密失败与其他失败路径统一收口到 `handle_upload_failure`（通知备份任务失败、归还槽位并回滚活跃计数）；执行报错时先把重启预登记但未启动的文件记为失败、等在跑的上传 / 下载结束后再结算，传输错误写入任务错误信息；账号未就绪的配置保持排队并在登录后自动继续，重启恢复的空任务会被修正
+- 🐛 **上传·重启后加密上传失败、加密中暂停 / 删除不生效**：重启恢复的加密任务保留了旧 `upload_id` 与已完成分片，但重启后重新加密的密文不同，续传必然对不上；旧版加密中暂停不生效（只处理 `Uploading` / `CheckingRapid`），删除任务也不中断加密、临时密文残留。现加密任务恢复时丢弃旧分片记录与 WAL 从头上传（未加密任务照常续传）；加密改为可取消（`CancellableReader` / `encrypt_file_with_progress_cancellable`），加密中暂停会中断本轮加密、继续时换新令牌重新加密，删除任务清掉 `<name>.dat` 与 `<name>.*.part`；删除与「继续」并发时统一移除任务、取消令牌并归还槽位，`start_task` 失败也归还槽位
+
+**工程：**
+- 🔧 新增 `GET /api/v1/autobackup/tasks/active` 与 `AutoBackupManager::list_active_tasks`（轻量字段、`owner_uid` 由配置补齐）；自动备份持久化新增 `cancel_unfinished_file_tasks` / `load_unfinished_upload_ids` / `load_unfinished_encrypted_names` / `save_file_tasks_batch`
+- 🔧 自动备份结算与传输收口到 `settle_task` / `settle_task_static` / `finalize_backup_task_if_no_pending` / `merge_processed_files` / `sum_transferred_bytes` / `record_transfer_error` / `current_task_status` / `discard_late_upload`；重启续传收口到 `resume_restored_files`，账号未就绪的配置由 `defer_until_account_ready` / `resume_waiting_configs` / `trigger_configs` 接续
+- 🔧 上传器失败收口到 `handle_upload_failure`，新增 `remove_task_and_release` / `renew_cancel_token` / `remove_encrypted_temp_files` / `bind_backup_task` / `unfinished_task_ids_of_backup`；`delete_snapshots_by_encrypted_names` 改为按配置 + 文件名限定并分批删除；`encrypt_file_with_progress_cancellable` 支持取消
+- 🔧 前端新增 `composables/useBackupUploads.ts`、`components/BackupUploadList.vue`、`components/FileStatusBar.vue`、`composables/useDirQuery.ts`、`utils/fileStats.ts` 与对应单测（含 `dirUrlSync.test.ts`）；本地文件接口 `listLocalFiles` 返回 `LocalFileListData` 并新增 `isLocalDirNotFoundError`
+
+---
+
+## v2.5.0
+
+本版本是**功能版本**，在 `v2.4.2` 基础上新增**在线预览 / 在线播放**（网盘文件与下载目录本地文件，音视频 / 图片 / PDF / 文本；加密文件按块随机定位解密，可选边下边解）与**重启后自动继续未完成任务**（默认关闭）；文件列表换上彩色文件类型图标，下载 / 上传列表补上文件夹剩余时间与完成时间。同时修加密 short read 导致的块不规整与解密静默截断、CDN 链接刷新检测对多任务失效、扫码登录确认无反应、Cookie 登录预热误判、登出死锁等旧问题。
+
+**新功能：**
+- ✨ **在线预览 / 播放·网盘文件**：新增 `backend/src/stream` 模块与 `/api/v1/stream` 路由（`POST /ticket` 换票据、`GET /play/:ticket/:filename` 票据自鉴权输出）。浏览器 `<video src>` / 外部播放器无法带 Authorization 头，所以先用 Bearer 换一个只能读单个文件的随机票据（`TicketPurpose::InBrowser` 30 分钟、`ExternalPlayer` 6 小时，每次请求滑动续期）；票据绑定 uid / fs_id / path，签发时按 uid 校验 fs_id 与 path 对应，删除账号时 `forget_uid` 吊销该账号的全部票据并清链接缓存、加密元数据与块缓存；请求日志里的播放票据只保留前 6 位。播放按 Range 向百度 CDN 拉取（拆成不超过会员单连接上限的子请求）并按顺序边收边转发，首块边收边转发；同一文件链接缓存 1 小时并做 single-flight 去重，取链按账号限速（默认每分钟 20 次，超限 429）。弹窗支持视频、音频、图片（可缩放旋转）、PDF、文本（`TextPreview` 取前 256KB，UTF-8 严格解码失败回退 GBK，截断时用流式解码丢弃不完整尾巴）；手机浏览器无法内嵌 PDF 时提示在新窗口打开。浏览器不支持直接播的格式（AVI / RMVB / WMA 等）只给外部播放器：Windows PotPlayer、macOS IINA、Android 系统播放器 / VLC、iOS VLC，并始终保留「复制流地址」。入口：网盘文件桌面端双击、移动端卡片点击或右键菜单「预览 / 播放」
+- ✨ **在线预览·下载目录本地文件**：本地文件列表新增「播放 / 预览」操作列（桌面双击、移动端点击也可），`POST /api/v1/stream/local-ticket` 签发本地票据；只允许下载目录内、已完成的普通文件，下载中（`.downloading`）与解密中（`.decrypt-{epoch}.tmp`）的临时文件不可预览；每次播放前按当前下载目录重新校验路径（防文件被删 / 换成指向外部的软链），由 `ServeFile` 直出，支持 Range / HEAD / 416
+- ✨ **在线播放·加密文件**：加密文件无需整份下载，服务端按 64 字节文件头段建块布局（块约 16MB），按 Range 确定需要的块并随机定位解密输出；密钥按当前密钥 → 历史密钥版本依次候选，文件头算法字节不可信（历史文件头写的是配置值，数据实际是 AES），解密时先试 AES-256-GCM 再试 ChaCha20-Poly1305，校验通过后确认并缓存。解密块 LRU 缓存按 `(uid, fs_id, 块序号)` 去重、同块并发只加载一次，容量由 `stream.decrypted_cache_mb` 控制（默认 128MB，0 关缓存）；同时进行的加密播放请求超过 `stream.max_sessions`（默认 4）返回 503。无加密映射的加密文件：下载并解密首块、按内容嗅探类型并补上扩展名，类型未知时前端放宽签发超时到 120 秒
+- ✨ **在线播放·加密音视频边下边解**：新增 `stream.progressive_decrypt`（默认关闭），设置页 → 加密 → 在线播放可开关，保存配置时 `set_progressive_decrypt` 热更新，对下一次播放立即生效、无需重启。AEAD 要整块到齐才能校验 tag，开启后利用 AES-GCM / ChaCha20-Poly1305 的流密码特性边收边异或密钥流先输出，同时攒下原始密文，整块到齐后再走 AEAD 验证 tag（通过后进块缓存）；起播从等一整块（约 16MB）降到秒级。代价：校验通过前的明文已送给播放器，被篡改 / 损坏时最坏花屏一帧后断流；只用于音视频（`is_audio_video`），图片 / PDF / 文本预览仍先校验后输出；出现 tag 校验失败的文件后续只走先校验后输出。前端票据回传 `progressive` 以切换提示文案，加密播放弹窗与设置页都标明安全取舍
+- ✨ **任务·重启后自动继续未完成的任务**：新增 `persistence.auto_resume_on_restart`（默认 false，仅在 `auto_recover_tasks` 开启时生效），设置页「重启后自动继续」。持久化元数据新增 `paused_by_user` 标记：用户手动暂停（单个 / 批量 / 文件夹）时置 true，用户点继续时置 false；启动恢复按持久化元数据挑出重启前未完成、且未手动暂停的单文件下载 / 上传 / 文件夹下载任务，在运行时依赖（加密快照 / 密钥存储 / 各 uid 的 folder_manager）全部注入完成后由后台任务重新排队，仍受并发槽位限制；手动暂停的任务保持暂停，自动备份、分享同步内部任务由各自模块恢复不受影响
+- ✨ **传输列表·剩余时间与完成时间**：文件夹下载显示剩余时间（`calculateFolderETA` 扣除 `skipped_size`，`scan_completed === false` 时返回 null 显示计算中）；已完成下载任务（含文件夹）与上传任务显示 `completed_at` 完成时间，WebSocket 事件的毫秒时间戳统一转秒存储
+- ✨ **文件列表·彩色文件类型图标**（感谢 @bupt2017 PR #197）：新增 `FileTypeIcon.vue` + `utils/fileIcon.ts`，按扩展名区分文件夹、视频、音频、图片、压缩包、字幕、PDF、Word / Excel / PPT、文本、代码、安装包、种子、电子书与默认文件，桌面表格与移动端卡片统一替换原来的单一文件夹 / 文档图标
+
+**问题修复：**
+- 🐛 **加密·short read 导致块不规整、解密静默截断、文件头算法字节与实际不符**（重要）：旧版加密用单次 `read` 切块，NFS / SMB / FUSE 等挂载卷上会出现 short read，中间块长度不一致，破坏「块 i 偏移 = 头 + i × 定长块」的随机定位前提；解密按文件头 `total_chunks` 循环，实际块数多于声明时尾部数据被静默丢弃；分块加密（`encrypt_file_with_progress`）固定用 AES-256-GCM，但快照与文件头可能记录配置里的 ChaCha20。现加密改用 `read_full` / `read_full_async` 循环读满、结束后 `verify_encrypted_input_size` 校验读取总量等于开始时文件大小（加密期间源文件变化报错）；解密按「读到 EOF」循环并 `verify_decrypted_size` 校验明文总量（少于原始大小报错，多于保留并告警（旧版加密时源文件仍增长），大小吻合但块数不一致告警），新增 `check_ciphertext_len` 防损坏的长度字段触发超大分配；快照固定记录实际算法 `aes256gcm`；解密与在线播放统一先试 AES 再试 ChaCha20；独立解密工具 `decrypt-cli` 同步修复（读到 EOF 保留声明块之后的真实数据、文件头标 ChaCha20 且解密失败时按 AES 重试、校验明文总量），版本升至 `0.1.1`
+- 🐛 **下载·收尾 rename 持任务锁、加密重试未接管已收尾密文、取消文件夹下载漏清空目录**：收尾的 rename 在网络盘 / 杀软拦截下可能耗时数秒，旧版持任务锁会卡住暂停、删除、进度更新与任务列表；现 `finalize_download_output` 改用独立 `output_lock` 串行化「临时文件 ↔ 正式路径」操作与 `output_finalized` 读写，任务锁只在读写字段时短暂持有，重复收尾幂等，过期收尾协程（收尾窗口内被暂停 / 恢复 / 删除）不再 rename 新一轮临时文件。加密任务解密失败后重试时，把正式路径上本任务已收尾的密文接管回临时路径按断点续传（仅 `output_finalized` 且为加密任务、持锁、文件名 / 大小 / 临时文件检查通过时），不再整文件重下并把它留在正式路径。取消文件夹下载并删除文件时，改为子任务报告实际删掉的文件（`removed_by_tasks`），只沿这些文件所在目录清理空目录，不再因删除前快照漏掉排队子任务新下完的目录
+- 🐛 **下载·CDN 链接刷新检测失效与卡在下载中 0 速**：旧版速度异常检测看全局总速度、线程停滞检测看全局线程，多任务并发时一个任务正常、另一个卡住，全局指标正常导致卡住的任务永不刷新链接；旧版线程进度只在下载尝试结束时更新，看不出线程是否还在出数据。现速度异常检测按单个任务判断：以本任务单线程平均速度（总速度 / 真正在下载的线程数）相对基线判断，并订阅并发环境变化重建基线；线程停滞检测新增 `ChunkProgressTracker` 按下载线程实时进度取快照、按进度差算各线程速度，连续两个窗口确认停滞（小样本窗口过滤瞬时 0 速），任务线数少于 `min_threads_for_detection` 时要求全部停滞（单线程卡死也能触发），无线程不触发；检测定时器改用 `Delay` 并避开默认 Burst。另修分片拿不到下载预算许可时只回滚 active 计数、反复被选中卡住任务：现从 `active_tasks` 移除并发送 `AutoRequeueRequest` 退回等待队列（受重排次数上限约束，最终会明确失败）
+- 🐛 **登录·扫码确认无反应**：旧版前端用 `setInterval` 叠加并发轮询状态接口，而百度 `channel/unicast` 长轮询无事件时会挂起约 30 秒，叠加的请求在百度侧留下大量监听连接，一次性的扫码 / 确认事件容易推给已断开的连接而丢失；后端轮询期间持有 `qrcode_auth` 读锁，且前端请求超时断开时 Axum 丢弃 handler，百度一次性下发的 v 码被消费后确认 / 预热 / 初始化会停在半路。现后端同一 sign 单飞轮询（`QRCODE_POLLS`），登录成功后的会话保存、预热与管理器初始化在 `tokio::spawn` 后台任务执行，终态结果缓存供断开后重新轮询直接取回；长轮询单独用 `QRCODE_POLL_TIMEOUT_SEC = 40` 秒超时，无事件按等待扫码处理；前端改为串行轮询（等上一次返回再发下一次），停止 / 刷新二维码时用 `AbortController` 中止在途请求，状态查询超时放宽到大于后端最长耗时
+- 🐛 **登录·Cookie 登录预热误判**：从 `pan.baidu.com` 复制的 Cookie 没有 PTOKEN（属 passport 域），旧版仍走完整预热链路导致失败；预热失败时还会把已保存的 bdstoken 覆盖成 `None`、刷新预热时间并落盘（例如启动时一次网络抖动）；预热成功判断又检查 csrfToken，而无 PTOKEN 的快捷路径拿不到它。现无 PTOKEN 时直接用现有 Cookie 请求 `/api/loginStatus`、`/api/gettemplatevariable` 获取 bdstoken，失败返回 Err 不覆盖旧值；创建文件夹 / 上传 / 转存依赖的 bdstoken 成为预热成功判据；Cookie 字符串解析改为按 `;` 与换行统一切分，兼容分号 / 换行混用与整行粘贴带上的 `Cookie:` 前缀
+- 🐛 **账号·登出卡死与超时过短**：旧版登出写成 `if let Some(active) = *state.active_uid.read().await { ... }`，Rust 2021 中条件里的 RwLock 读锁守卫延续到整个块结束，`delete_account_helper` 内设置活跃账号要写 active_uid 时自死锁，接口永不返回；现先读出 UID 释放读锁。前端 Cookie 登录与登出以前用默认超时，现 Cookie 登录放宽到 60 秒、登出 30 秒
+- 🐛 **文件列表·sticky 表头行悬浮高亮残留**（感谢 @bupt2017 PR #197）：Element Plus 在 JS 里给行加 `.hover-row`，与 sticky 表头 / 行列布局叠加时灰底会残留到错误行；现屏蔽 `.hover-row` 灰底，改由纯 CSS `:hover` 控制行悬浮高亮，并为选中行（`is-selected`）单独配色，表格行加 `row-key="fs_id"`
+- 🐛 **文件列表·多选后逐行线性扫描**：旧版每行渲染与右键菜单判断都用 `selectedFiles.some(...)` 扫描已选列表，大目录多选时每行都是线性扫描；现 `selectedFsIds` 改为按 `fs_id` 的 Set 查询
+- 🐛 **界面·添加账号页账号数显示 0、表格操作列被裁剪、移动端无省略号**：直达 / 刷新添加账号页时账号列表未加载，横幅显示「已有 0 个账号」，现与生成二维码并行拉取账号列表（失败不影响扫码）；账号管理操作列固定在右侧并收窄到 150px，文件列表文件名列 `min-width` 400 → 240，避免窄屏表格被裁剪；移动端文件卡片文件名与时间放进带省略号的子元素（flex 子项上的 `text-overflow` 对匿名子项不生效）
+
+**工程：**
+- 🔧 新增 `backend/src/stream`（`ticket` / `link_cache` / `range` / `fetcher` / `chunk_cache` / `encrypted` 及 `encrypted/progressive.rs` / `handlers` / `mod`）；`StreamService::forget_uid` 接入删除账号流程；请求日志 `redact_uri_for_log` 脱敏播放票据
+- 🔧 新增 `[stream]` 配置段（`max_upstream_connections=8`、`prefetch_depth=2`、`locate_rate_per_minute=20`、`max_sessions=4`、`decrypted_cache_mb=128`、`progressive_decrypt=false`）；旧前端提交配置缺 `stream` 段时服务端保留当前值；除 `progressive_decrypt` 外字段绑定了信号量 / 缓存容量，需重启生效
+- 🔧 持久化新增 `auto_resume_on_restart` 与 `paused_by_user`；启动恢复只产出 `AutoResumePlan`，等运行时依赖全部注入后再后台执行 `auto_resume_restored_tasks`；新增 `pause_task_by_user` / `pause_folder_by_user` 区分手动暂停
+- 🔧 加密新增 `read_full` / `read_full_async` / `read_chunk_nonce` / `verify_decrypted_size` / `check_ciphertext_len` / `verify_encrypted_input_size`；下载收尾改为 `output_lock` + `output_finalized`；文件夹取消清理按子任务实际删掉的文件清理空目录
+- 🔧 下载检测：新增 `ChunkProgressTracker` 线程级实时进度与按任务取样的速度 / 线程数接口，`ThreadStagnationDetector` 改为按任务、双窗口确认；拿不到下载许可时自动重排队；新增 `CONNECT_TIMEOUT_SEC = 10`、`QRCODE_POLL_TIMEOUT_SEC = 40`
+- 🔧 前端新增 `previewKind.ts` / `externalPlayers.ts` / `FilePreviewDialog.vue` / `TextPreview.vue` / `ExternalPlayerMenu.vue` / `FileTypeIcon.vue` / `fileIcon.ts` 与对应单测；`decrypt-cli` 新增历史兼容解密测试，版本升至 `0.1.1`
+
+---
+
+## v2.4.2
 
 本版本是**维护版本**，在 `v2.4.1` 基础上修三处会动到用户文件的问题：覆盖下载中途失败会毁掉原文件、删除未完成的下载任务会删掉目标路径上的原文件、取消文件夹下载并删除文件会把整个本地目录删掉。同时修自动备份启用 / 禁用配置时请求卡死、并发改配置互相踩踏，自动备份配置支持编辑名称与冲突策略。
 

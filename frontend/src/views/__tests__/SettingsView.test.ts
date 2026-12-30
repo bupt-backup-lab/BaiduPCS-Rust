@@ -79,6 +79,9 @@ vi.mock('@/components/settings/AccountManagementSection.vue', () => ({
 vi.mock('@/views/settings/BudgetPanel.vue', () => ({
   default: { name: 'BudgetPanel', template: '<div />' },
 }))
+vi.mock('@/components/settings/OpenListSettingsSection.vue', () => ({
+  default: { name: 'OpenListSettingsSection', template: '<div />' },
+}))
 vi.mock('@/components/FilePicker', () => ({
   FilePickerModal: { name: 'FilePickerModal', template: '<div />' },
 }))

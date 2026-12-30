@@ -17,6 +17,12 @@ vi.mock('@/stores/auth', () => ({
   useAuthStore: () => auth,
 }))
 
+vi.mock('@/stores/openlist', () => ({
+  useOpenListStore: () => ({
+    config: { enabled: false, takeoverMode: 'off', crossAccountDeleteTakeover: true, accounts: {} },
+  }),
+}))
+
 vi.mock('@/utils/responsive', async () => {
   const { ref } = await import('vue')
   return { useIsMobile: () => ref(false) }

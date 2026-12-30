@@ -980,7 +980,8 @@ impl HistoryDbManager {
             .map_err(|e| anyhow!("获取数据库锁失败: {}", e))?;
 
         let deleted = conn.execute(
-            "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2",
+            "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2
+             AND (task_type != 'upload' OR is_backup = 0)",
             params![task_type, status],
         )?;
 
@@ -1013,11 +1014,13 @@ impl HistoryDbManager {
 
         let deleted = match owner_uid {
             Some(uid) => conn.execute(
-                "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2 AND owner_uid = ?3",
+                "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2 AND owner_uid = ?3
+                 AND (task_type != 'upload' OR is_backup = 0)",
                 params![task_type, status, uid as i64],
             )?,
             None => conn.execute(
-                "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2",
+                "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2
+                 AND (task_type != 'upload' OR is_backup = 0)",
                 params![task_type, status],
             )?,
         };
@@ -1696,6 +1699,7 @@ impl HistoryDbManager {
             // 由上游恢复逻辑按迁移矩阵“分支 C”回填 active_uid。
             owner_uid: row.owner_uid.map(|u| u as u64),
             failure_reason: None,
+            paused_by_user: None,
         })
     }
 
@@ -1741,6 +1745,7 @@ impl HistoryDbManager {
             // 🔥 多账号归属：从列读出
             owner_uid: row.owner_uid.map(|u| u as u64),
             failure_reason: None,
+            paused_by_user: None,
             // 历史库存的是已归档的终态文件夹，不会再走补任务，冲突策略无意义，故不建列
             conflict_strategy: None,
             skipped_count: row.skipped_count.max(0) as u64,
@@ -2111,6 +2116,7 @@ mod tests {
             backup_config_id: None,
             owner_uid: Some(42),
             failure_reason: None,
+            paused_by_user: None,
             conflict_strategy: None,
             skipped_count: 4,
             skipped_size: 3_307_595,
@@ -2270,6 +2276,42 @@ mod tests {
             .get_completed_local_paths_by_group("none")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn clear_upload_history_preserves_backups_and_respects_owner() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = HistoryDbManager::new(&dir.path().join("h.db"))?;
+        for (id, uid, backup) in [
+            ("normal", 1, false),
+            ("backup", 1, true),
+            ("other", 2, false),
+        ] {
+            let mut task = TaskMetadata::new_upload(
+                id.into(),
+                "/l".into(),
+                "/r".into(),
+                10,
+                10,
+                1,
+                None,
+                None,
+            );
+            task.owner_uid = Some(uid);
+            task.is_backup = backup;
+            task.mark_completed();
+            db.add_task_to_history(&task)?;
+        }
+
+        db.remove_tasks_by_type_status_owner("upload", "completed", Some(1))?;
+        assert!(!db.task_exists_in_history("normal")?);
+        assert!(db.task_exists_in_history("backup")?);
+        assert!(db.task_exists_in_history("other")?);
+
+        db.remove_tasks_by_type_and_status("upload", "completed")?;
+        assert!(!db.task_exists_in_history("other")?);
+        assert!(db.task_exists_in_history("backup")?);
+        Ok(())
     }
 
     /// 菜单进度统计用的轻量查询：已完成、非备份，按类型区分，并标出是否属于文件夹

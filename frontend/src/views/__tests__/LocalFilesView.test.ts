@@ -13,6 +13,13 @@ vi.mock('@/utils/responsive', () => ({
 vi.mock('@/api/localFiles', () => ({
   listLocalFiles: vi.fn(),
   deleteLocalFiles: vi.fn(),
+  isLocalDirNotFoundError: vi.fn(() => false),
+}))
+
+// 地址栏同步见 dirUrlSync.test.ts，这里只需占位
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ path: '/local', query: {} }),
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }))
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
@@ -46,6 +53,7 @@ async function mountView() {
       stubs: {
         'el-table': true,
         'el-table-column': true,
+        FilePreviewDialog: true,
       },
     },
   })
@@ -80,6 +88,10 @@ describe('LocalFilesView 移动端多选', () => {
       pageSize: 100,
       hasMore: false,
       permissionInfo: null,
+      rootPath: '/downloads',
+      folderCount: 1,
+      fileCount: 2,
+      totalSize: 3072,
     })
   })
 
@@ -120,6 +132,10 @@ describe('LocalFilesView 移动端多选', () => {
       pageSize: 100,
       hasMore: false,
       permissionInfo: null,
+      rootPath: '/downloads',
+      folderCount: 1,
+      fileCount: 2,
+      totalSize: 3072,
     })
 
     await cardByName(wrapper, '剧集').trigger('click')
@@ -129,6 +145,61 @@ describe('LocalFilesView 移动端多选', () => {
     expect(vi.mocked(listLocalFiles).mock.calls[0][0]).toBe('/downloads/剧集')
     // @ts-expect-error setup 内部状态
     expect(wrapper.vm.selectedFiles).toHaveLength(0)
+
+    wrapper.unmount()
+  })
+
+  it('点击可预览的文件卡片打开预览，带上本地路径；不可预览的不打开', async () => {
+    const { listLocalFiles } = await import('@/api/localFiles')
+    const exe = makeEntry({ id: 'f3', name: 'setup.exe', path: '/downloads/setup.exe' })
+    vi.mocked(listLocalFiles).mockResolvedValueOnce({
+      entries: [folder, movie, doc, exe],
+      currentPath: '/downloads',
+      parentPath: null,
+      total: 4,
+      page: 0,
+      pageSize: 100,
+      hasMore: false,
+      permissionInfo: null,
+      rootPath: '/downloads',
+      folderCount: 1,
+      fileCount: 2,
+      totalSize: 3072,
+    })
+    const wrapper = await mountView()
+
+    await cardByName(wrapper, 'setup.exe').trigger('click')
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(false)
+
+    await cardByName(wrapper, '电影.mkv').trigger('click')
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(true)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewTarget).toEqual({
+      source: 'local', path: '/downloads/电影.mkv', name: '电影.mkv', size: 2048,
+    })
+    // 打开预览不影响勾选
+    expect(wrapper.find('.mobile-batch-bar').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('已有勾选时点文件卡片切换勾选，不弹预览', async () => {
+    const wrapper = await mountView()
+    await clickCardCheckbox(wrapper, '文档.pdf')
+
+    await cardByName(wrapper, '电影.mkv').trigger('click')
+    await nextTick()
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(false)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.selectedFiles.map((f: { name: string }) => f.name)).toEqual(['文档.pdf', '电影.mkv'])
+
+    // 再点一次取消勾选
+    await cardByName(wrapper, '电影.mkv').trigger('click')
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.selectedFiles.map((f: { name: string }) => f.name)).toEqual(['文档.pdf'])
 
     wrapper.unmount()
   })
@@ -182,6 +253,10 @@ describe('LocalFilesView 移动端多选', () => {
       pageSize: 100,
       hasMore: false,
       permissionInfo: null,
+      rootPath: '/downloads',
+      folderCount: 1,
+      fileCount: 2,
+      totalSize: 3072,
     })
     await cardByName(wrapper, '剧集').trigger('click')
     await flushPromises()
@@ -198,6 +273,56 @@ describe('LocalFilesView 移动端多选', () => {
     expect(wrapper.find('.mobile-file-card').exists()).toBe(false)
     expect(wrapper.find('.mobile-batch-bar').exists()).toBe(false)
     expect(wrapper.find('.toolbar-buttons').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('LocalFilesView 桌面端预览', () => {
+  beforeEach(async () => {
+    responsive.isMobile = false
+    const { listLocalFiles } = await import('@/api/localFiles')
+    vi.mocked(listLocalFiles).mockReset()
+    vi.mocked(listLocalFiles).mockResolvedValue({
+      entries: [folder, movie, doc],
+      currentPath: '/downloads',
+      parentPath: null,
+      total: 3,
+      page: 0,
+      pageSize: 100,
+      hasMore: false,
+      permissionInfo: null,
+      rootPath: '/downloads',
+      folderCount: 1,
+      fileCount: 2,
+      totalSize: 3072,
+    })
+  })
+
+  afterEach(() => {
+    responsive.isMobile = true
+    document.body.innerHTML = ''
+  })
+
+  it('单击文件行不打开预览（避免勾选时误触），双击打开', async () => {
+    const wrapper = await mountView()
+
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowClick(movie)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(false)
+
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowDblClick(folder)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(false)
+
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowDblClick(movie)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(true)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewTarget.path).toBe('/downloads/电影.mkv')
+
     wrapper.unmount()
   })
 })

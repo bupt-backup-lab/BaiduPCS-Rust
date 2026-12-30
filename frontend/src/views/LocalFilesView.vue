@@ -59,6 +59,7 @@
           :data="fileList"
           style="width: 100%"
           @row-click="handleRowClick"
+          @row-dblclick="handleRowDblClick"
           @selection-change="handleSelectionChange"
           @sort-change="handleSortChange"
           :default-sort="{ prop: 'name', order: 'ascending' }"
@@ -87,6 +88,14 @@
         <el-table-column label="修改时间" width="180" prop="updatedAt" sortable="custom">
           <template #default="{ row }">
             {{ formatTime(row.updatedAt) }}
+          </template>
+        </el-table-column>
+
+        <el-table-column label="操作" width="90">
+          <template #default="{ row }">
+            <el-button v-if="canPreview(row)" link type="primary" @click.stop="openPreview(row)">
+              {{ previewLabel(row) }}
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -132,7 +141,7 @@
         <el-icon class="is-loading"><Loading /></el-icon>
         <span>加载中...</span>
       </div>
-      <div v-else-if="!hasMore && fileList.length > 0" class="no-more">
+      <div v-else-if="listComplete && fileList.length > 0" class="no-more">
         没有更多了
       </div>
 
@@ -140,12 +149,25 @@
       <el-empty v-if="!loading && fileList.length === 0" description="当前目录为空"/>
     </div>
 
+    <!-- 底部状态栏；移动端勾选时让位给批量操作栏（已选大小显示在操作栏内） -->
+    <FileStatusBar
+        v-if="listStats && !(isMobile && selectedFiles.length > 0)"
+        :stats="listStats"
+        complete
+        :selected="selectedStats"
+        :compact="isMobile"
+    />
+
+    <!-- 在线预览 / 播放 -->
+    <FilePreviewDialog v-model="previewVisible" :target="previewTarget" />
+
     <div
         v-if="isMobile && selectedFiles.length > 0"
         class="mobile-batch-bar"
     >
       <div class="mobile-batch-bar__meta">
         <span class="mobile-batch-bar__count">已选 {{ selectedFiles.length }} 项</span>
+        <span v-if="selectedStats.files > 0" class="mobile-batch-bar__size">{{ formatFileSize(selectedStats.size) }}</span>
         <el-button class="mobile-batch-bar__select-all" text type="primary" size="small" @click="selectAllLoaded">全选</el-button>
         <el-button class="mobile-batch-bar__clear" text size="small" @click="clearMobileSelection">取消</el-button>
       </div>
@@ -163,10 +185,23 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onBeforeUnmount, computed, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { listLocalFiles, deleteLocalFiles, type FileEntry, type SortField, type SortOrder } from '@/api/localFiles'
+import {
+  listLocalFiles,
+  deleteLocalFiles,
+  isLocalDirNotFoundError,
+  type FileEntry,
+  type SortField,
+  type SortOrder,
+} from '@/api/localFiles'
 import { formatFileSize, formatTime } from '@/api/filesystem'
+import type { PreviewTarget } from '@/api/stream'
+import FilePreviewDialog from '@/components/FilePreviewDialog.vue'
+import FileStatusBar from '@/components/FileStatusBar.vue'
+import { summarizeFiles, type FileStats } from '@/utils/fileStats'
+import { useDirQuery, type DirHistoryMode } from '@/composables/useDirQuery'
+import { getPreviewInfo, isMediaKind } from '@/utils/previewKind'
 import { useIsMobile } from '@/utils/responsive'
 
 const isMobile = useIsMobile()
@@ -184,58 +219,137 @@ const sortOrder = ref<SortOrder>('asc')
 const fileListRef = ref<HTMLElement | null>(null)
 const selectedFiles = ref<FileEntry[]>([])
 const batchDeleting = ref(false)
+const previewVisible = ref(false)
+const previewTarget = ref<PreviewTarget | null>(null)
 
-// 本地路径的分隔符随系统而定：Windows 是 \，类 Unix 是 /，两种都要能拆
-const PATH_SEPARATOR_RE = /[\\/]/
+// 下载目录的统计（后端对整个目录统计，不受分页影响）；null 表示尚未加载过
+const listStats = ref<FileStats | null>(null)
+// 是否已全部加载；不能用 !hasMore 代替，翻页失败时 hasMore 也会置 false
+const listComplete = ref(false)
+const selectedStats = computed(() =>
+    summarizeFiles(selectedFiles.value, (f) => f.entryType === 'directory', (f) => f.size),
+)
 
-const pathParts = computed(() => {
-  if (!currentPath.value || currentPath.value === rootPath.value) return []
-  const relative = currentPath.value.startsWith(rootPath.value)
-      ? currentPath.value.slice(rootPath.value.length)
-      : currentPath.value
-  return relative.split(PATH_SEPARATOR_RE).filter(p => p)
-})
+// 请求版本号，用于丢弃过期的响应（快速切换目录 / 前进后退）
+let requestVersion = 0
+// 正在加载（非追加）的目标目录（相对路径）
+const pendingDir = ref<string | null>(null)
+
+// 本地路径的分隔符随系统而定：Windows 是 \，类 Unix 是 /（此时 \ 是合法的文件名字符，不能拆）
+const separator = computed(() => (/^([A-Za-z]:|\\\\)/.test(rootPath.value) ? '\\' : '/'))
+
+// 去掉首尾斜杠并折叠连续斜杠
+function trimSlashes(p: string): string {
+  return p.replace(/\/+/g, '/').replace(/^\/|\/$/g, '')
+}
+
+// 转为相对下载目录的路径（`/` 分隔，根目录为空串）；传入的已是相对路径时只做归一化
+function toRelativeDir(path: string): string {
+  const root = rootPath.value.replace(/[\\/]+$/, '')
+  let relative = path
+  if (path === root || path === rootPath.value) {
+    relative = ''
+  } else if (rootPath.value && path.startsWith(root + separator.value)) {
+    relative = path.slice(root.length)
+  }
+  return trimSlashes(separator.value === '\\' ? relative.replace(/\\/g, '/') : relative)
+}
+
+const currentDir = computed(() => toRelativeDir(currentPath.value))
+const pathParts = computed(() => currentDir.value.split('/').filter(p => p))
 
 function getPathUpTo(index: number): string {
   const parts = pathParts.value.slice(0, index + 1)
-  // 沿用根目录自身的分隔符，避免在 Windows 下拼出 D:\root/a/b 这种混合路径
-  const separator = rootPath.value.includes('\\') ? '\\' : '/'
   const root = rootPath.value.replace(/[\\/]+$/, '')
-  return root + separator + parts.join(separator)
+  return root + separator.value + parts.join(separator.value)
 }
 
-async function loadFiles(path: string, append: boolean = false) {
+// 目录与地址栏 /local?path=<相对下载目录的路径> 同步，链接中不暴露本机绝对路径
+const dirQuery = useDirQuery('/local', trimSlashes)
+
+// not_found 为目录不可用；stale 为已被更新的请求取代，调用方应放弃后续处理
+type LoadResult = 'ok' | 'not_found' | 'error' | 'stale'
+
+// path 可为绝对路径或相对路径；silent 时失败不弹错误提示；history 为成功后写入地址栏的方式
+async function loadFiles(
+    path: string,
+    append: boolean = false,
+    options: { silent?: boolean; history?: DirHistoryMode } = {},
+): Promise<LoadResult> {
+  const version = ++requestVersion
   if (append) {
     loadingMore.value = true
   } else {
     loading.value = true
-    currentPage.value = 0
-    hasMore.value = true
+    // 在途的分页请求已作废，不会再复位 loadingMore
+    loadingMore.value = false
+    pendingDir.value = toRelativeDir(path)
   }
 
   try {
-    const page = append ? currentPage.value : 0
+    // 页码只在成功后前进
+    const page = append ? currentPage.value + 1 : 0
     const data = await listLocalFiles(path, page, 100, sortField.value, sortOrder.value)
+    if (version !== requestVersion) return 'stale'
 
     if (append) {
       fileList.value = [...fileList.value, ...data.entries]
     } else {
       fileList.value = data.entries
+      rootPath.value = data.rootPath
       currentPath.value = data.currentPath
-      if (!rootPath.value) {
-        rootPath.value = data.currentPath
-      }
       // 与桌面端 el-table 换数据后清空勾选一致（含切目录 / 刷新 / 排序）
       selectedFiles.value = []
+      dirQuery.syncDir(currentDir.value, options.history ?? 'replace')
     }
 
+    listStats.value = {
+      total: data.total,
+      folders: data.folderCount,
+      files: data.fileCount,
+      size: data.totalSize,
+    }
     hasMore.value = data.hasMore
+    listComplete.value = !data.hasMore
     currentPage.value = data.page
-  } catch (error: any) {
-    ElMessage.error(error.message || '加载本地文件列表失败')
+    return 'ok'
+  } catch (error) {
+    if (version !== requestVersion) return 'stale'
+    // 分页失败后停止继续加载，避免滚动时反复重试；切目录失败则保留原列表的分页状态
+    if (append) hasMore.value = false
+    if (!options.silent) {
+      ElMessage.error((error instanceof Error && error.message) || '加载本地文件列表失败')
+    }
+    return isLocalDirNotFoundError(error) ? 'not_found' : 'error'
   } finally {
-    loading.value = false
-    loadingMore.value = false
+    if (version === requestVersion) {
+      loading.value = false
+      loadingMore.value = false
+      pendingDir.value = null
+    }
+  }
+}
+
+// 打开地址栏指定的目录（直达链接、前进 / 后退）；目录不可用时逐级回退到最近的上级目录
+async function openDirFromUrl() {
+  const dir = dirQuery.dirInUrl()
+  // 与正在加载 / 已打开的目录一致：地址栏是本页自己写入的，无需重复加载
+  if (listStats.value !== null && toRelativeDir(dir) === (pendingDir.value ?? currentDir.value)) {
+    // 同一目录的非规范写法（如 Windows 的 a\b）换成规范地址
+    if (pendingDir.value === null) dirQuery.syncDir(currentDir.value, 'replace')
+    return
+  }
+
+  let target = dir
+  let result = await loadFiles(target, false, { silent: target !== '' })
+  while (target !== '' && (result === 'not_found' || result === 'error')) {
+    // 非「目录不可用」的错误不逐级上探，直接回到下载目录
+    // 首次加载失败时还不知道系统分隔符，两种都按层级拆（类 Unix 上最多多试一次）
+    target = result === 'not_found' && /[\\/]/.test(target) ? target.replace(/[\\/]+[^\\/]*$/, '') : ''
+    result = await loadFiles(target, false, { silent: target !== '' })
+  }
+  if (result === 'ok' && target !== dir) {
+    ElMessage.info(`无法打开链接指向的目录「${dir}」，已打开${target === '' ? '下载目录' : `「${target}」`}`)
   }
 }
 
@@ -249,12 +363,14 @@ function handleSortChange({ prop, order }: { prop: string; order: 'ascending' | 
   // order 为 null（取消排序）时回退到默认：文件名升序
   sortField.value = order ? (LOCAL_SORT_PROP_MAP[prop] ?? 'name') : 'name'
   sortOrder.value = order === 'descending' ? 'desc' : 'asc'
+  // 重排失败时原列表仍是旧顺序，不能再按新顺序接着翻页；成功后会重新置位
+  hasMore.value = false
   loadFiles(currentPath.value)
 }
 
 async function loadNextPage() {
-  if (loadingMore.value || !hasMore.value) return
-  currentPage.value++
+  // 正在切换目录 / 刷新时 currentPath 仍是旧值，不能触发分页
+  if (loading.value || loadingMore.value || !hasMore.value) return
   await loadFiles(currentPath.value, true)
 }
 
@@ -267,7 +383,9 @@ function handleScroll(event: Event) {
 }
 
 function navigateToDir(path: string) {
-  loadFiles(path || '')
+  // 防连点：同一目标目录正在加载中时忽略重复点击
+  if (pendingDir.value !== null && toRelativeDir(path) === pendingDir.value) return
+  loadFiles(path, false, { history: 'push' })
 }
 
 function refreshFileList() {
@@ -275,9 +393,37 @@ function refreshFileList() {
 }
 
 function handleRowClick(row: FileEntry) {
+  // 移动端已有勾选（底部批量栏出现）：点文件卡片切换勾选，不弹预览打断批量操作；文件夹照常进入
+  if (isMobile.value && row.entryType === 'file' && selectedFiles.value.length > 0) {
+    toggleMobileSelect(row)
+    return
+  }
   if (row.entryType === 'directory') {
     navigateToDir(row.path)
+  } else if (isMobile.value && canPreview(row)) {
+    // 移动端卡片：点文件直接预览（桌面端单击不打开，避免勾选时误触，改为双击或操作列）
+    openPreview(row)
   }
+}
+
+// 桌面端双击文件行：预览
+function handleRowDblClick(row: FileEntry) {
+  if (canPreview(row)) {
+    openPreview(row)
+  }
+}
+
+function canPreview(row: FileEntry): boolean {
+  return row.entryType === 'file' && getPreviewInfo(row.name).kind !== 'unsupported'
+}
+
+function previewLabel(row: FileEntry): string {
+  return isMediaKind(getPreviewInfo(row.name).kind) ? '播放' : '预览'
+}
+
+function openPreview(row: FileEntry) {
+  previewTarget.value = { source: 'local', path: row.path, name: row.name, size: row.size ?? 0 }
+  previewVisible.value = true
 }
 
 function getRowClassName({ row }: { row: FileEntry }) {
@@ -335,9 +481,9 @@ async function handleBatchDelete() {
               }
               selectedFiles.value = []
               await refreshFileList()
-            } catch (error: any) {
+            } catch (error) {
               done()
-              ElMessage.error(error.message || '删除失败')
+              ElMessage.error((error instanceof Error && error.message) || '删除失败')
             } finally {
               instance.confirmButtonLoading = false
             }
@@ -349,8 +495,19 @@ async function handleBatchDelete() {
   }
 }
 
+// 浏览器前进 / 后退、手动改地址
+watch(() => [dirQuery.route.path, dirQuery.route.query.path], () => {
+  // 离场过渡期间路由已指向其他页面，不处理
+  if (dirQuery.isActive()) void openDirFromUrl()
+})
+
 onMounted(() => {
-  loadFiles('')
+  void openDirFromUrl()
+})
+
+onBeforeUnmount(() => {
+  // 作废在途请求，避免离开后仍继续回退 / 弹提示
+  requestVersion++
 })
 </script>
 
@@ -508,6 +665,13 @@ export { Folder, Document, Refresh, HomeFilled, Loading, Delete } from '@element
     color: var(--el-text-color-primary);
     margin-right: 4px;
     flex-shrink: 0;
+  }
+
+  &__size {
+    font-size: 12px;
+    color: var(--el-text-color-secondary);
+    margin-right: 4px;
+    white-space: nowrap;
   }
 
   &__actions {
